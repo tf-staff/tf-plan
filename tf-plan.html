@@ -196,10 +196,17 @@
 
 var APP_KEY  = '6268ba8d8351a5d9b0ca51b209ccd821';
 var APP_NAME = 'TF-Plan';
-var APP_VERSION = 'v4.10';
-var WL_NOTE_MAX = 160;
-var MOVER_LIVE_MS = 60000;    // a browser counts as online if it checked in within this window
-var MOVER_PRUNE_MS = 120000;  // drop registry entries older than this   // workload note character limit   // shown after the name; also cache-busts internal iframe URLs
+var APP_VERSION = 'v4.11';   // shown after the name; also cache-busts internal iframe URLs
+var WL_NOTE_MAX = 160;        // workload note character limit
+/* IMPORTANT — Trello stores ALL of a Power-Up's board/shared keys as ONE
+   blob, and every t.set rewrites the whole blob from that browser's cached
+   copy. A browser whose copy is a second or two behind silently reverts
+   other people's changes (workload reports, timers). So: write the board
+   blob as rarely as possible. Only authorized (card-moving) browsers send
+   a heartbeat, and only once a minute. */
+var HEARTBEAT_EVERY_MS = 60000;   // authorized browsers check in this often
+var MOVER_LIVE_MS = 150000;       // counts as alive if checked in within this window
+var MOVER_PRUNE_MS = 300000;      // drop registry entries older than this
 
 var SCAN_INTERVAL_MS = 15000;
 var CLAIM_STALE_MS   = 120000;
@@ -341,6 +348,33 @@ function wlColor(v){
 
 /* toast the current viewer when their own workload report has gone stale.
    Opt-in: only members with at least one prior report get nudged. */
+/* Each browser keeps a copy of the last report its person submitted. If the
+   board's copy is older (another browser's save overwrote it), put it back. */
+function myWlKey(ctx){ return 'tfplan_wlmine_' + ctx.board + '_' + ctx.member; }
+function getMyWl(ctx){
+  try { var s = localStorage.getItem(myWlKey(ctx)); return s ? JSON.parse(s) : null; } catch(e){ return null; }
+}
+function setMyWl(ctx, entry){
+  try { localStorage.setItem(myWlKey(ctx), JSON.stringify(entry)); } catch(e){}
+}
+var repairBusy = false;
+function repairMyWorkload(t){
+  var ctx;
+  try { ctx = t.getContext(); } catch(e){ return; }
+  if (!ctx || !ctx.member || repairBusy) return;
+  var mine = getMyWl(ctx);
+  if (!mine || !mine.updatedTs) return;
+  repairBusy = true;
+  t.get('board', 'shared', 'tfplan_workload').then(function(wl){
+    wl = wl || {};
+    var cur = wl[ctx.member];
+    if (cur && (cur.updatedTs || 0) >= mine.updatedTs) return;   // board is up to date (or newer, from another computer)
+    wl[ctx.member] = mine;
+    console.log('[TF-Plan] restored my workload report that another browser had overwritten');
+    return t.set('board', 'shared', 'tfplan_workload', wl);
+  }).catch(function(){}).then(function(){ repairBusy = false; });
+}
+
 function checkWorkloadNudge(t){
   var ctx;
   try { ctx = t.getContext(); } catch(e){ return; }
@@ -353,9 +387,11 @@ function checkWorkloadNudge(t){
     var wl = res[0], mem = res[1], remind = res[2];
     if (remind === false) return;                 // person turned reminders off
     var e = wl && wl[ctx.member];
-    if (!e || !e.updatedTs) return;               // opt-in: only after a first report
+    var mine = getMyWl(ctx);                      // trust our own newer copy if the board's got overwritten
+    var ts = Math.max((e && e.updatedTs) || 0, (mine && mine.updatedTs) || 0);
+    if (!ts) return;                              // opt-in: only after a first report
     var now = Date.now();
-    if (now - e.updatedTs < WORKLOAD_STALE_MS) return;
+    if (now - ts < WORKLOAD_STALE_MS) return;
     /* once when the report turns 4h old, then at most every 4h while it stays
        stale. Update resets the stamp to 0 (dashboard). */
     var k = 'tfplan_wlnudge_' + ctx.board + '_' + ctx.member;
@@ -535,6 +571,7 @@ var scanT = null;
 var scanTimerId = null;
 var scanBusy = false;
 var lastMoveError = null;
+var lastHeartbeatTs = 0;
 
 function ensureScanLoop(t){
   scanT = t;
@@ -551,11 +588,11 @@ function scanAndMove(){
   var t = scanT;
   var now = Date.now();
 
-  /* heartbeat: prove to panels/dashboard that a mover is alive here.
-     tfplan_movers = { clientId: { ts, a:1|0 } } — one compact entry per open
-     board tab, so the dashboard can count them. Written together with
-     tfplan_health in a single set. */
+  /* heartbeat: authorized browsers only, at most once a minute (see the
+     note at HEARTBEAT_EVERY_MS). tfplan_movers = { clientId: { ts, a:1 } }. */
   var authedNow = !!getStoredToken();
+  if (authedNow && now - lastHeartbeatTs >= HEARTBEAT_EVERY_MS - 1000) {
+  lastHeartbeatTs = now;
   t.get('board', 'shared', 'tfplan_movers').catch(function(){ return null; }).then(function(m){
     m = (m && typeof m === 'object') ? m : {};
     Object.keys(m).forEach(function(k){ if (!m[k] || now - (m[k].ts || 0) > MOVER_PRUNE_MS) delete m[k]; });
@@ -565,7 +602,9 @@ function scanAndMove(){
       tfplan_movers: m
     });
   }).catch(function(){});
+  }
 
+  repairMyWorkload(t);
   checkWorkloadNudge(t);
 
   t.get('board', 'shared', 'tfplan_index')
@@ -707,8 +746,8 @@ function initPanel(){
 
   function overdueMsg(){
     var h = cache.health;
-    if (!h || (Date.now() - (h.ts || 0)) > 60000)
-      return 'Overdue — no mover heartbeat. No board tab is running TF-Plan; reload the board on the always-open machine.';
+    if (!h || (Date.now() - (h.ts || 0)) > MOVER_LIVE_MS || !h.authed)
+      return 'Overdue — no authorized mover is checking in. On the always-open machine: reload the board, then TF-Plan board button → Authorize.';
     if (!h.authed)
       return 'Overdue — a mover is running (' + (h.ver || '?') + ') but not authorized. TF-Plan board button → Authorize.';
     if (h.lastError)
@@ -998,6 +1037,11 @@ function initDashboard(){
       var liveAuthed = liveIds.filter(function(k){ return movers[k].a; }).length;
       var index = res[0] || {}, log = res[1] || [], health = res[2] || null;
       var workload = res[3] || {}, me = res[4];
+      if (me){
+        var mineLocal = null;
+        try { mineLocal = getMyWl({ board: t.getContext().board, member: me.id }); } catch(e){}
+        if (mineLocal && mineLocal.updatedTs > ((workload[me.id] && workload[me.id].updatedTs) || 0)) workload[me.id] = mineLocal;
+      }
       var myWl = (me && workload[me.id]) || null;
       var authed = !!getStoredToken();
       var ids = Object.keys(index).sort(function(a, b){
@@ -1019,15 +1063,14 @@ function initDashboard(){
       else {
         var ago = Math.max(0, Math.round((Date.now() - lastTs) / 1000));
         var errTxt = (health && health.lastError) ? 'err: ' + health.lastError : '';
-        hb = ago <= 60
+        hb = ago <= MOVER_LIVE_MS / 1000
           ? '<span class="savechip ok num">alive</span><span class="who"' + (errTxt ? ' title="' + esc(errTxt) + '"' : '') + '>' +
             esc((health && health.ver) || '') + (errTxt ? ' · ' + esc(errTxt) : '') + '</span>'
           : '<span class="savechip err">stale ' + (ago > 3600 ? Math.round(ago/3600) + 'h' : Math.round(ago/60) + 'm') + ' ago</span>';
       }
       mvHtml += '<div class="auth-row"><span class="lbl" style="margin:0">Mover</span>' + hb + '</div>';
       mvHtml += '<div class="auth-row"><span class="lbl" style="margin:0">Browsers</span>' +
-                '<span class="savechip' + (liveAuthed ? ' ok' : ' err') + ' num" id="moverCount">' + liveAuthed + ' can move cards</span>' +
-                '<span class="who num">' + liveIds.length + ' online</span></div>';
+                '<span class="savechip' + (liveAuthed ? ' ok' : ' err') + ' num" id="moverCount">' + liveAuthed + ' can move cards</span></div>';
 
       mvHtml += '<div class="auth-row"><span class="lbl" style="margin:0">This browser</span>' +
               (authed
@@ -1219,6 +1262,7 @@ function initDashboard(){
           if (ttl) setTimeout(function(){ chipEl.hidden = true; }, ttl);
         }
         wchip('saving\u2026');
+        var myEntry = null;
         t.get('board', 'shared', 'tfplan_workload').then(function(wl){
           wl = wl || {};
           wl[me.id] = {
@@ -1228,8 +1272,10 @@ function initDashboard(){
             checkin: document.getElementById('wlCheckin').checked,
             updatedTs: Date.now()
           };
+          myEntry = wl[me.id];
           return t.set('board', 'shared', 'tfplan_workload', wl);
         }).then(function(){
+          try { setMyWl({ board: t.getContext().board, member: me.id }, myEntry); } catch(e){}
           try { localStorage.setItem('tfplan_wlnudge_' + t.getContext().board + '_' + me.id, '0'); } catch(e){}
           try { if (t.hideAlert) t.hideAlert(); } catch(e){}   // clear a persistent reminder right away
           wlDraft = null;
