@@ -203,7 +203,7 @@
 
 var APP_KEY  = '6268ba8d8351a5d9b0ca51b209ccd821';
 var APP_NAME = 'TF-Plan';
-var APP_VERSION = 'v4.12';   // shown after the name; also cache-busts internal iframe URLs
+var APP_VERSION = 'v4.13';   // shown after the name; also cache-busts internal iframe URLs
 var WL_NOTE_MAX = 160;        // workload note character limit
 /* IMPORTANT — Trello stores ALL of a Power-Up's board/shared keys as ONE
    blob, and every t.set rewrites the whole blob from that browser's cached
@@ -217,8 +217,8 @@ var MOVER_PRUNE_MS = 300000;      // drop registry entries older than this
 
 var SCAN_INTERVAL_MS = 15000;
 var CLAIM_STALE_MS   = 120000;
-var CLAIM_SETTLE_MS  = 900;
-var LOG_CAP          = 50;
+var CLAIM_SETTLE_MS  = 2000;   // longer settle: the confirm read may go over the network (v4.13)
+var LOG_CAP          = 10;   // was 50 — the log alone could exceed Trello's 4,096-character storage cap
 
 var CLIENT_ID = 'c-' + Math.random().toString(36).slice(2, 10);
 var TOKEN_KEY = 'tfplan_token_' + APP_KEY;
@@ -397,13 +397,15 @@ function repairMyWorkload(t){
   var mine = getMyWl(ctx);
   if (!mine || !mine.updatedTs) return;
   repairBusy = true;
-  t.get('board', 'shared', 'tfplan_workload').then(function(wl){
-    wl = wl || {};
+  var authed = !!getStoredToken();
+  saveBoard(t, function(b){
+    if (!authed && tabLooksStale(b)) return false;      // this tab may be behind: don't write from it
+    var wl = b.tfplan_workload || {};
     var cur = wl[ctx.member];
-    if (cur && (cur.updatedTs || 0) >= mine.updatedTs) return;   // board is up to date (or newer, from another computer)
+    if (cur && (cur.updatedTs || 0) >= mine.updatedTs) return false;   // board is up to date (or newer, from another computer)
     wl[ctx.member] = mine;
+    b.tfplan_workload = wl;
     console.log('[TF-Plan] restored my workload report that another browser had overwritten');
-    return t.set('board', 'shared', 'tfplan_workload', wl);
   }).catch(function(){}).then(function(){ repairBusy = false; });
 }
 
@@ -481,25 +483,147 @@ function themeWithRetries(t){
    wins; stale claims (dead client) are stolen after CLAIM_STALE_MS.
    ===================================================================== */
 
+/* =====================================================================
+   BOARD STORAGE — every write goes through saveBoard() (v4.13)
+   Trello keeps ALL of TF-Plan's board/shared keys in ONE record capped at
+   4,096 characters, and t.set rewrites the whole record from this tab's
+   cached copy. So each save here:
+     1. reads the newest copy — straight from Trello's servers when this
+        browser is authorized (bypasses a stale tab cache), else the cache;
+     2. applies the change;
+     3. trims the move log so the record stays under the cap;
+     4. writes every key back in ONE t.set (no half-finished multi-step saves);
+     5. reports failures instead of swallowing them.
+   ===================================================================== */
+var BOARD_KEYS  = ['tfplan_index', 'tfplan_log', 'tfplan_health', 'tfplan_movers', 'tfplan_workload'];
+var STORE_LIMIT = 4096;    // Trello's cap for one Power-Up's board/shared data
+var STORE_SAFE  = 3800;    // trim the log to stay under this
+var lastSaveError = null, lastStoreSize = 0;
+
+function readBoardCache(t){
+  return Promise.all(BOARD_KEYS.map(function(k){ return t.get('board', 'shared', k).catch(function(){ return null; }); }))
+    .then(function(vals){ var b = {}; BOARD_KEYS.forEach(function(k, i){ if (vals[i] != null) b[k] = vals[i]; }); return b; });
+}
+/* authorized browsers read the live copy from Trello's REST API */
+function readBoardFresh(t){
+  var tok = getStoredToken(), board = null;
+  try { board = t.getContext().board; } catch(e){}
+  if (!tok || !board || typeof fetch !== 'function') return readBoardCache(t);
+  return fetch('https://api.trello.com/1/boards/' + board + '/pluginData?key=' + APP_KEY + '&token=' + tok)
+    .then(function(r){
+      if (r.status === 401){ clearToken(); throw 'unauthorized'; }
+      if (!r.ok) throw 'http ' + r.status;
+      return r.json();
+    })
+    .then(function(list){
+      var rec = (list || []).filter(function(p){
+        return p && typeof p.value === 'string' && p.value.indexOf('"tfplan_') !== -1 &&
+               (!p.access || p.access === 'shared');
+      })[0];
+      if (!rec) throw 'no record';
+      var v = JSON.parse(rec.value), b = {};
+      BOARD_KEYS.forEach(function(k){ if (v[k] != null) b[k] = v[k]; });
+      return b;
+    })
+    .catch(function(){ return readBoardCache(t); });   // network trouble: fall back to the cache
+}
+function compactLog(log){
+  return (Array.isArray(log) ? log : []).slice(0, LOG_CAP).map(function(l){
+    return { cardName: String(l.cardName || '').slice(0, 48), destListName: String(l.destListName || '').slice(0, 30),
+             setByName: l.setByName ? String(l.setByName).slice(0, 24) : null, act: l.act || 'moved', movedTs: l.movedTs };
+  });
+}
+function bundleSize(b){ try { return JSON.stringify(b).length; } catch(e){ return 0; } }
+function fitBundle(b){
+  if (b.tfplan_log) b.tfplan_log = compactLog(b.tfplan_log);
+  while (b.tfplan_log && b.tfplan_log.length && bundleSize(b) > STORE_SAFE) b.tfplan_log.pop();
+  return bundleSize(b);
+}
+/* mutate(b) edits the bundle in place; return false to skip the write;
+   throw { abort: 'reason' } to cancel. Saves from one browser run one at a time. */
+var saveQueue = Promise.resolve();
+function saveBoard(t, mutate){
+  var run = function(){
+    return readBoardFresh(t).then(function(b){
+      var r = mutate(b);
+      if (r === false) return { skipped: true };
+      var size = fitBundle(b);
+      lastStoreSize = size;
+      if (size > STORE_LIMIT) throw new Error('storage full (' + size + ' of ' + STORE_LIMIT + ' characters)');
+      var out = {};
+      BOARD_KEYS.forEach(function(k){ if (b[k] !== undefined) out[k] = b[k]; });
+      return t.set('board', 'shared', out).then(function(){ lastSaveError = null; return { result: r, size: size }; });
+    }).catch(function(e){
+      if (e && e.abort) throw e.abort;
+      lastSaveError = String((e && e.message) || e || 'save failed');
+      console.warn('[TF-Plan] save failed:', lastSaveError);
+      throw e;
+    });
+  };
+  var p = saveQueue.then(run, run);
+  saveQueue = p.catch(function(){});
+  return p;
+}
+/* A tab whose live connection to Trello has dropped keeps showing (and would
+   write back) old data. Authorized movers check in every minute, so a
+   heartbeat much older than that in THIS tab's copy means the tab is behind
+   (or no mover is running). Used to hold back background writes. */
+function tabLooksStale(b){
+  var h = b && b.tfplan_health;
+  return !!(h && h.ts && Date.now() - h.ts > MOVER_LIVE_MS * 2);
+}
+
+/* Done-ledger (v4.13): a whole-bundle save from a tab that is a second
+   behind can put back a stage we already executed. The mover remembers
+   what it executed (and any link card it created), so such a stage is
+   re-marked done instead of being run again (no duplicate moves/links). */
+var DONE_KEY = 'tfplan_done';
+function doneKey(cardId, st){ return cardId + '|' + st.at + '|' + (st.action || 'move') + '|' + st.destListId; }
+function ledgerGet(){ try { return JSON.parse(localStorage.getItem(DONE_KEY) || '{}') || {}; } catch(e){ return {}; } }
+function ledgerAdd(k, linkId){
+  var l = ledgerGet(), now = Date.now();
+  Object.keys(l).forEach(function(x){ if (!l[x] || now - (l[x].ts || 0) > 86400000) delete l[x]; });
+  l[k] = { ts: now, link: linkId || null };
+  try { localStorage.setItem(DONE_KEY, JSON.stringify(l)); } catch(e){}
+}
+/* shift a stage that the ledger says we already ran (no REST call, no log line) */
+function reapplyDone(t, cardId){
+  return saveBoard(t, function(b){
+    var index = b.tfplan_index || {};
+    var e = normEntry(index[cardId]);
+    var st = pendingStage(e);
+    if (!st) return false;
+    var rec = ledgerGet()[doneKey(cardId, st)];
+    if (!rec) return false;
+    e.stages = (e.stages || []).slice(1);
+    if (rec.link) e.linkCardId = rec.link;
+    if (e.stages.length){ delete e.claimedBy; delete e.claimedAt; index[cardId] = e; }
+    else delete index[cardId];
+    b.tfplan_index = index;
+    console.log('[TF-Plan] stage for ' + cardId + ' was already executed here (an older save had put it back) — re-marked done');
+  });
+}
+
 function moveStage(t, cardId, token){
   var executed;        // stage we ended up executing (for the log)
   var entrySnap;
   var createdLinkId;   // set when a create-link stage makes a card
-  return t.get('board', 'shared', 'tfplan_index').then(function(index){
-    index = index || {};
+  return saveBoard(t, function(b){
+    var index = b.tfplan_index || {};
     var e = normEntry(index[cardId]);
-    if (!e) return Promise.reject('gone');
+    if (!e) throw { abort: 'gone' };
     var st = pendingStage(e);
-    if (!st || st.at > Date.now()) return Promise.reject('not-due');
+    if (!st || st.at > Date.now()) throw { abort: 'not-due' };
+    if (ledgerGet()[doneKey(cardId, st)]) throw { abort: 'already-done' };
     if (e.claimedBy && e.claimedBy !== CLIENT_ID &&
-        (Date.now() - (e.claimedAt || 0)) < CLAIM_STALE_MS) return Promise.reject('claimed-elsewhere');
+        (Date.now() - (e.claimedAt || 0)) < CLAIM_STALE_MS) throw { abort: 'claimed-elsewhere' };
     e.claimedBy = CLIENT_ID;
     e.claimedAt = Date.now();
     index[cardId] = e;
-    return t.set('board', 'shared', 'tfplan_index', index);
+    b.tfplan_index = index;
   })
   .then(function(){ return sleep(CLAIM_SETTLE_MS); })
-  .then(function(){ return t.get('board', 'shared', 'tfplan_index'); })
+  .then(function(){ return readBoardFresh(t).then(function(b){ return b.tfplan_index; }); })
   .then(function(index){
     index = index || {};
     var e = normEntry(index[cardId]);
@@ -538,60 +662,60 @@ function moveStage(t, cardId, token){
       return resp.json().catch(function(){ return {}; });
     }).then(function(body){
       if (act === 'create-link' && body && body.id) createdLinkId = body.id;
+      ledgerAdd(doneKey(cardId, executed), createdLinkId);
     });
   })
   .then(function(){
-    /* shift the executed stage; persist created link id; drop entry when done */
-    return t.get('board', 'shared', 'tfplan_index').then(function(index){
-      index = index || {};
-      var e = normEntry(index[cardId]);
-      if (e){
-        e.stages = (e.stages || []).slice(1);
-        if (createdLinkId) e.linkCardId = createdLinkId;
-        if (e.stages.length){
-          delete e.claimedBy; delete e.claimedAt;
-          index[cardId] = e;
-        } else {
-          delete index[cardId];
+    /* ONE save: shift the executed stage (persist created link id; drop the
+       entry when done) AND add the log line. Retried, because if this save
+       were lost the stage would run again later (duplicate move / link). */
+    var finish = function(){
+      return saveBoard(t, function(b){
+        var index = b.tfplan_index || {};
+        var e = normEntry(index[cardId]);
+        if (e){
+          e.stages = (e.stages || []).slice(1);
+          if (createdLinkId) e.linkCardId = createdLinkId;
+          if (e.stages.length){
+            delete e.claimedBy; delete e.claimedAt;
+            index[cardId] = e;
+          } else {
+            delete index[cardId];
+          }
         }
-      }
-      return t.set('board', 'shared', 'tfplan_index', index);
-    });
-  })
-  .then(function(){
-    return t.get('board', 'shared', 'tfplan_log').then(function(log){
-      log = log || [];
-      var act = executed.action || 'move';
-      log.unshift({
-        cardId: cardId,
-        cardName: entrySnap.cardName,
-        destListName: executed.destListName,
-        setByName: entrySnap.setByName,
-        act: act === 'create-link' ? 'linked' : (act === 'delete-card' ? 'unlinked' : 'moved'),
-        movedTs: Date.now()
+        b.tfplan_index = index;
+        var act = executed.action || 'move';
+        var log = b.tfplan_log || [];
+        log.unshift({
+          cardName: entrySnap.cardName,
+          destListName: executed.destListName,
+          setByName: entrySnap.setByName,
+          act: act === 'create-link' ? 'linked' : (act === 'delete-card' ? 'unlinked' : 'moved'),
+          movedTs: Date.now()
+        });
+        b.tfplan_log = log;
       });
-      if (log.length > LOG_CAP) log.length = LOG_CAP;
-      return t.set('board', 'shared', 'tfplan_log', log);
-    });
+    };
+    return finish().catch(function(){ return sleep(2000).then(finish); });
   })
   .then(function(){
     lastMoveError = null;
     console.log('[TF-Plan] ' + (executed.action || 'move') + ' executed for card ' + cardId + ' -> ' + executed.destListName);
   })
   .catch(function(reason){
+    if (reason === 'already-done') return reapplyDone(t, cardId).catch(function(){});
     if (reason === 'gone' || reason === 'claimed-elsewhere' ||
         reason === 'lost-claim' || reason === 'not-due') return;
-    lastMoveError = String(reason);
+    lastMoveError = String((reason && reason.message) || reason);
     console.warn('[TF-Plan] moveStage(' + cardId + '):', reason);
-    return t.get('board', 'shared', 'tfplan_index').then(function(index){
-      index = index || {};
+    return saveBoard(t, function(b){
+      var index = b.tfplan_index || {};
       var e = index[cardId];
-      if (e && e.claimedBy === CLIENT_ID){
-        delete e.claimedBy;
-        delete e.claimedAt;
-        return t.set('board', 'shared', 'tfplan_index', index);
-      }
-    });
+      if (!(e && e.claimedBy === CLIENT_ID)) return false;
+      delete e.claimedBy;
+      delete e.claimedAt;
+      b.tfplan_index = index;
+    }).catch(function(){});
   });
 }
 
@@ -625,14 +749,13 @@ function scanAndMove(){
   var authedNow = !!getStoredToken();
   if (authedNow && now - lastHeartbeatTs >= HEARTBEAT_EVERY_MS - 1000) {
   lastHeartbeatTs = now;
-  t.get('board', 'shared', 'tfplan_movers').catch(function(){ return null; }).then(function(m){
-    m = (m && typeof m === 'object') ? m : {};
+  saveBoard(t, function(b){
+    var m = (b.tfplan_movers && typeof b.tfplan_movers === 'object') ? b.tfplan_movers : {};
     Object.keys(m).forEach(function(k){ if (!m[k] || now - (m[k].ts || 0) > MOVER_PRUNE_MS) delete m[k]; });
-    m[CLIENT_ID] = { ts: now, a: authedNow ? 1 : 0 };
-    return t.set('board', 'shared', {
-      tfplan_health: { clientId: CLIENT_ID, ts: now, ver: APP_VERSION, authed: authedNow, lastError: lastMoveError },
-      tfplan_movers: m
-    });
+    m[CLIENT_ID] = { ts: now, a: 1 };
+    b.tfplan_movers = m;
+    b.tfplan_health = { clientId: CLIENT_ID, ts: now, ver: APP_VERSION, authed: true,
+                        lastError: lastMoveError || lastSaveError, size: lastStoreSize || bundleSize(b) };
   }).catch(function(){});
   }
 
@@ -656,9 +779,23 @@ function scanAndMove(){
         console.warn('[TF-Plan] stages are due but this client is not authorized — open the TF-Plan board button and authorize.');
         return null;
       }
-      return dueIds.reduce(function(chain, cardId){
-        return chain.then(function(){ return moveStage(t, cardId, tok); });
-      }, Promise.resolve());
+      /* One designated mover (v4.13): when several authorized browsers are
+         live, only the one with the lowest id executes, so two machines
+         never move the same card. Others step in only if a stage is more
+         than a minute overdue (the designated mover is stuck or gone). */
+      return readBoardFresh(t).then(function(b){
+        var m = b.tfplan_movers || {}, nowL = Date.now();
+        var live = Object.keys(m).filter(function(k){ return m[k] && m[k].a && nowL - (m[k].ts || 0) <= MOVER_LIVE_MS; }).sort();
+        var leader = live[0];
+        var mine = dueIds.filter(function(id){
+          if (!leader || leader === CLIENT_ID) return true;
+          var st = pendingStage(normEntry((b.tfplan_index || {})[id]));
+          return st && nowL - st.at > 60000;
+        });
+        return mine.reduce(function(chain, cardId){
+          return chain.then(function(){ return moveStage(t, cardId, tok); });
+        }, Promise.resolve());
+      });
     })
     .catch(function(err){ console.warn('[TF-Plan] scan error', err); })
     .then(function(){ scanBusy = false; });
@@ -909,10 +1046,10 @@ function initPanel(){
     if (cancelBtn) cancelBtn.onclick = function(){
       chip('cancelling…');
       var outcome;
-      t.get('board', 'shared', 'tfplan_index').then(function(idx){
-        idx = idx || {};
+      saveBoard(t, function(b){
+        var idx = b.tfplan_index || {};
         outcome = buildCancel(idx, cardId);
-        return t.set('board', 'shared', 'tfplan_index', idx);
+        b.tfplan_index = idx;
       }).then(function(){
         if (outcome === 'scheduled'){
           chip('removing link…');
@@ -922,7 +1059,7 @@ function initPanel(){
         }
         cache.entry = null;
         render();
-      }, function(){ chip('failed', 'err', 3000); });
+      }, function(e){ chip(/storage full/.test(String(e && e.message)) ? 'storage full' : 'failed', 'err', 3000); });
     };
 
     var presets = document.getElementById('presets');
@@ -1026,10 +1163,10 @@ function initPanel(){
       : cache.card.url;
 
     chip('saving…');
-    t.get('board', 'shared', 'tfplan_index').then(function(idx){
-      idx = idx || {};
+    saveBoard(t, function(b){
+      var idx = b.tfplan_index || {};
       idx[cardId] = newEntry;
-      return t.set('board', 'shared', 'tfplan_index', idx);
+      b.tfplan_index = idx;
     }).then(function(){
       cache.entry = newEntry;
       render();
@@ -1039,7 +1176,7 @@ function initPanel(){
       if (tok && stages[0].at <= Date.now()){
         moveStage(t, cardId, tok).then(function(){ sync(); });
       }
-    }, function(){ chip('save failed', 'err', 3000); });
+    }, function(e){ chip(/storage full/.test(String(e && e.message)) ? 'storage full — tell Steven' : 'save failed', 'err', 4000); });
   }
 
   /* 1s tick — countdown text + depleting progress bar, no relayout */
@@ -1159,6 +1296,12 @@ function initDashboard(){
           : '<span class="savechip err">stale ' + (ago > 3600 ? Math.round(ago/3600) + 'h' : Math.round(ago/60) + 'm') + ' ago</span>';
       }
       mvHtml += '<div class="auth-row"><span class="lbl" style="margin:0">Mover</span>' + hb + '</div>';
+      var storeSize = bundleSize({ tfplan_index: res[0], tfplan_log: res[1], tfplan_health: res[2], tfplan_workload: res[3], tfplan_movers: res[5] });
+      var storePct = Math.round(storeSize / STORE_LIMIT * 100);
+      mvHtml += '<div class="auth-row"><span class="lbl" style="margin:0">Storage</span>' +
+                '<span class="savechip num' + (storePct > 85 ? ' err' : ' ok') + '">' + storePct + '% full</span>' +
+                '<span class="who num">' + (storeSize / 1000).toFixed(1) + ' of ' + (STORE_LIMIT / 1000).toFixed(1) + 'k characters' +
+                (health && health.lastError ? ' · last save: ' + esc(health.lastError) : '') + '</span></div>';
       mvHtml += '<div class="auth-row"><span class="lbl" style="margin:0">Browsers</span>' +
                 '<span class="savechip' + (liveAuthed ? ' ok' : ' err') + ' num" id="moverCount">' + liveAuthed + ' can move cards</span></div>';
 
@@ -1181,6 +1324,11 @@ function initDashboard(){
       var wlVal = wlDraft ? wlDraft.level : (myWl ? myWl.level : 5);
       var wlNote = wlDraft ? wlDraft.note : '';   // cleared after each Update
       var wlCheckin = wlDraft ? wlDraft.checkin : !!(myWl && myWl.checkin);
+      if (tabLooksStale({ tfplan_health: health })){
+        var staleMin = Math.round((Date.now() - health.ts) / 60000);
+        wlHtml += '<div class="hintline" style="color:var(--yellow);margin:6px 0 2px">This view hasn\u2019t refreshed in ' + staleMin +
+                  ' min. If teammates\u2019 reports look old, reload this board.</div>';
+      }
       wlHtml += '<div class="lbl">My workload</div>' +
               '<div class="wl-srow">' +
               '<input type="range" class="wl" id="wlSlider" min="1" max="10" step="1" value="' + wlVal + '">' +
@@ -1353,8 +1501,8 @@ function initDashboard(){
         }
         wchip('saving\u2026');
         var myEntry = null;
-        t.get('board', 'shared', 'tfplan_workload').then(function(wl){
-          wl = wl || {};
+        saveBoard(t, function(b){
+          var wl = b.tfplan_workload || {};
           wl[me.id] = {
             name: me.fullName,
             level: parseInt(wlSlider.value, 10),
@@ -1363,7 +1511,7 @@ function initDashboard(){
             updatedTs: Date.now()
           };
           myEntry = wl[me.id];
-          return t.set('board', 'shared', 'tfplan_workload', wl);
+          b.tfplan_workload = wl;
         }).then(function(){
           try { setMyWl({ board: t.getContext().board, member: me.id }, myEntry); } catch(e){}
           try { localStorage.setItem('tfplan_wlnudge_' + t.getContext().board + '_' + me.id, '0'); } catch(e){}
@@ -1371,17 +1519,17 @@ function initDashboard(){
           wlDraft = null;
           wchip('updated \u2713', 'ok', 2200);
           setTimeout(render, 2400);
-        }, function(){ wchip('save failed', 'err', 3000); });
+        }, function(e){ wchip(/storage full/.test(String(e && e.message)) ? 'storage full' : 'save failed', 'err', 4000); });
       };
 
       Array.prototype.forEach.call(app.querySelectorAll('[data-cancel]'), function(b){
         b.onclick = function(){
           var id = b.getAttribute('data-cancel');
           var outcome;
-          t.get('board', 'shared', 'tfplan_index').then(function(idx){
-            idx = idx || {};
+          saveBoard(t, function(b){
+            var idx = b.tfplan_index || {};
             outcome = buildCancel(idx, id);
-            return t.set('board', 'shared', 'tfplan_index', idx);
+            b.tfplan_index = idx;
           }).then(function(){
             var tok = getStoredToken();
             if (outcome === 'scheduled' && tok) return moveStage(t, id, tok);
