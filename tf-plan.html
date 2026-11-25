@@ -70,6 +70,13 @@
   .quick .cust input{width:100%; height:100%; text-align:right; padding:6px 18px 6px 4px; font-size:12px}
   .quick .cust .u{position:absolute; right:6px; font-size:11px; color:var(--dimmer); pointer-events:none}
   .quick .cust input:focus + .u{color:var(--blue)}
+  /* timing selector (Countdown | Date & time) + date/time row */
+  .seg.timing{margin:9px 0 6px}
+  .seg.timing button{font-size:11px; padding:4px 10px}
+  .quick .dt-date{flex:1.6 1 0; min-width:0}
+  .quick .dt-time{flex:1.1 1 0; min-width:0}
+  .quick input[type=date],.quick input[type=time]{font-size:12px; padding:6px 6px; color-scheme:dark}
+  html[data-color-mode="light"] .quick input[type=date],html[data-color-mode="light"] .quick input[type=time]{color-scheme:light}
 
   .go{appearance:none; cursor:pointer; font:inherit; font-weight:700; font-size:12.5px; width:100%;
     color:var(--btn-text); background:var(--blue); border:0; border-radius:6px; padding:8px 0; margin-top:10px;
@@ -196,7 +203,7 @@
 
 var APP_KEY  = '6268ba8d8351a5d9b0ca51b209ccd821';
 var APP_NAME = 'TF-Plan';
-var APP_VERSION = 'v4.11';   // shown after the name; also cache-busts internal iframe URLs
+var APP_VERSION = 'v4.12';   // shown after the name; also cache-busts internal iframe URLs
 var WL_NOTE_MAX = 160;        // workload note character limit
 /* IMPORTANT — Trello stores ALL of a Power-Up's board/shared keys as ONE
    blob, and every t.set rewrites the whole blob from that browser's cached
@@ -295,15 +302,40 @@ function fmtCountdown(ms){
   if (h > 0) return h + ':' + String(m).padStart(2, '0') + ':' + String(sec).padStart(2, '0');
   return m + ':' + String(sec).padStart(2, '0');
 }
+/* ----- Pacific time: TF-Plan shows and accepts times in Pacific only,
+   whatever timezone the viewer's computer is set to. Handles PST/PDT. */
+var PT_ZONE = 'America/Los_Angeles';
+function ptParts(ms){
+  var p = {};
+  new Intl.DateTimeFormat('en-US', { timeZone: PT_ZONE, hourCycle: 'h23', year:'numeric', month:'2-digit',
+    day:'2-digit', hour:'2-digit', minute:'2-digit' }).formatToParts(new Date(ms)).forEach(function(x){ p[x.type] = x.value; });
+  return { y: +p.year, mo: +p.month, d: +p.day, h: (+p.hour) % 24, mi: +p.minute };
+}
+function ptOffsetMs(ms){                       // PT wall clock minus UTC at this instant
+  var p = ptParts(ms);
+  return Date.UTC(p.y, p.mo - 1, p.d, p.h, p.mi) - Math.floor(ms / 60000) * 60000;
+}
+function ptWallToMs(y, mo, d, h, mi){          // a Pacific wall-clock time -> timestamp
+  var guess = Date.UTC(y, mo - 1, d, h, mi);
+  var first = guess - ptOffsetMs(guess);
+  return guess - ptOffsetMs(first);
+}
+function pad2(n){ return String(n).padStart(2, '0'); }
+function ptDateStr(ms){ var p = ptParts(ms); return p.y + '-' + pad2(p.mo) + '-' + pad2(p.d); }
 function fmtClock(ts){
   var d = new Date(ts);
-  return d.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'}) + ' ' +
-         d.toLocaleDateString([], {month:'short', day:'numeric'});
+  return d.toLocaleTimeString('en-US', {hour:'numeric', minute:'2-digit', timeZone: PT_ZONE}) + ' ' +
+         d.toLocaleDateString('en-US', {month:'short', day:'numeric', timeZone: PT_ZONE});
+}
+function fmtWhenPT(ts){                         // "Fri, Nov 28 at 3:00 PM PT"
+  var d = new Date(ts);
+  return d.toLocaleDateString('en-US', {weekday:'short', month:'short', day:'numeric', timeZone: PT_ZONE}) + ' at ' +
+         d.toLocaleTimeString('en-US', {hour:'numeric', minute:'2-digit', timeZone: PT_ZONE}) + ' PT';
 }
 function fmtTsCol(ts){
   var d = new Date(ts);
-  return { d: d.toLocaleDateString([], {month:'short', day:'numeric'}),
-           t: d.toLocaleTimeString([], {hour:'numeric', minute:'2-digit'}) };
+  return { d: d.toLocaleDateString('en-US', {month:'short', day:'numeric', timeZone: PT_ZONE}),
+           t: d.toLocaleTimeString('en-US', {hour:'numeric', minute:'2-digit', timeZone: PT_ZONE}) };
 }
 function esc(s){
   return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
@@ -633,7 +665,7 @@ function scanAndMove(){
 }
 
 function estimatePanelHeight(entry){
-  return entry ? 172 : 196;   // active box vs. mode seg + selects + duration row
+  return entry ? 172 : 232;   // active box vs. mode seg + selects + timing seg + duration/date row
 }
 
 function initConnector(){
@@ -712,6 +744,19 @@ function initPanel(){
   var uiMode = 'boomerang';     // 'move' | 'boomerang' | '2step' | 'link'
   var selMinutes = 60;          // preset selection
   var selIndef = false;         // link mode: create with no deletion timer
+  var timing = 'countdown';     // 'countdown' | 'at' (date + time of day, Pacific)
+  try { if (localStorage.getItem('tfplan_timing') === 'at') timing = 'at'; } catch(e){}
+  var selDate = null, selTime = null;   // date mode inputs, kept across re-renders
+  function defaultAt(){               // a whole hour at least ~30 min away, Pacific
+    var p = ptParts(Date.now() + 90 * 60000);
+    selDate = selDate || (p.y + '-' + pad2(p.mo) + '-' + pad2(p.d));
+    selTime = selTime || (pad2(p.h) + ':00');
+  }
+  function targetMs(){                // chosen date+time as a timestamp, or null
+    var dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(selDate || ''), tm = /^(\d{1,2}):(\d{2})/.exec(selTime || '');
+    if (!dm || !tm) return null;
+    return ptWallToMs(+dm[1], +dm[2], +dm[3], +tm[1], +tm[2]);
+  }
   var cache = { entry: undefined, lists: [], card: null, me: null };
 
   function chip(txt, cls, ttl){
@@ -783,7 +828,7 @@ function initPanel(){
                 '<span class="num' + (rem <= 0 ? ' due' : '') + '" id="atNum">' +
                 (rem <= 0 ? 'moving…' : fmtCountdown(rem)) + '</span></div>' +
               '<div class="at-dest">' + esc(st ? (st.verb || 'moves to') : '') + ' <b>' + esc(st ? st.destListName : '') + '</b></div>' +
-              '<div class="at-meta num">at ' + (st ? fmtClock(st.at) : '') + ' · set by ' + esc(e.setByName || '—') + '</div>' +
+              '<div class="at-meta num">' + (st ? (e.timing === 'at' ? fmtWhenPT(st.at) : 'at ' + fmtClock(st.at) + ' PT') : '') + ' · set by ' + esc(e.setByName || '—') + '</div>' +
               '<div class="pb-row"><div class="pbar"><div class="pfill" id="pfill" style="width:' + pct.toFixed(2) + '%"></div></div>' +
               '<span class="pb-total" id="pbTotal">' + (e.mode === 'link' && !e.durationMin ? '∞' : fmtRemaining(totalMs)) + '</span></div>' +
               '<div class="hintline" id="ovd" hidden style="color:var(--yellow)">Overdue — no authorized mover has picked this up. Check the TF-Plan board button (authorize / version).</div>' +
@@ -809,20 +854,33 @@ function initPanel(){
                 '<div class="lbl">Then to (after timer)</div>' + listOptions('selB', false, true);
       } else {
         html += '<div class="lbl">Place link in</div>' + listOptions('selA', true, true) +
-                '<div class="hintline">A link card is created there now; this card stays put. It is deleted when the timer ends — pick ∞ to keep it indefinitely.</div>';
+                '<div class="hintline">A link card is created there now; this card stays put. It is deleted when the timer ends' +
+                (timing === 'countdown' ? ' — pick ∞ to keep it indefinitely.' : '.') + '</div>';
       }
 
-      html += '<div class="lbl">Duration</div><div class="quick" id="presets">';
-      [[30,'30m'],[60,'1h'],[120,'2h'],[240,'4h']].forEach(function(p){
-        html += '<button data-min="' + p[0] + '" aria-pressed="' + (!selIndef && p[0] === selMinutes) + '">' + p[1] + '</button>';
-      });
-      if (uiMode === 'link'){
-        html += '<button data-min="inf" aria-pressed="' + selIndef + '" title="Keep the link card indefinitely">∞</button>';
+      html += '<div class="seg timing" id="timingSeg" role="group" aria-label="Timing">' +
+              '<button data-timing="countdown" aria-pressed="' + (timing === 'countdown') + '">Countdown</button>' +
+              '<button data-timing="at" aria-pressed="' + (timing === 'at') + '">Date &amp; time</button></div>';
+      if (timing === 'countdown'){
+        html += '<div class="quick" id="presets">';
+        [[30,'30m'],[60,'1h'],[120,'2h'],[240,'4h']].forEach(function(p){
+          html += '<button data-min="' + p[0] + '" aria-pressed="' + (!selIndef && p[0] === selMinutes) + '">' + p[1] + '</button>';
+        });
+        if (uiMode === 'link'){
+          html += '<button data-min="inf" aria-pressed="' + selIndef + '" title="Keep the link card indefinitely">∞</button>';
+        }
+        html += '<span class="cust"><input class="min num" type="number" id="custH" min="0" placeholder="–"><span class="u">h</span></span>' +
+                '<span class="cust"><input class="min num" type="number" id="custM" min="0" placeholder="–"><span class="u">m</span></span>' +
+                '<button class="go inline" id="btnStart">Start</button>' +
+                '</div>';
+      } else {
+        defaultAt();
+        html += '<div class="quick">' +
+                '<input class="min num dt-date" type="date" id="dtDate" value="' + esc(selDate) + '" min="' + ptDateStr(Date.now()) + '">' +
+                '<input class="min num dt-time" type="time" id="dtTime" value="' + esc(selTime) + '">' +
+                '<button class="go inline" id="btnStart">Start</button>' +
+                '</div><div class="hintline num" id="dtHint"></div>';
       }
-      html += '<span class="cust"><input class="min num" type="number" id="custH" min="0" placeholder="–"><span class="u">h</span></span>' +
-              '<span class="cust"><input class="min num" type="number" id="custM" min="0" placeholder="–"><span class="u">m</span></span>' +
-              '<button class="go inline" id="btnStart">Start</button>' +
-              '</div>';
     }
 
     app.innerHTML = html;
@@ -886,8 +944,33 @@ function initPanel(){
       };
     });
 
+    var tseg = document.getElementById('timingSeg');
+    if (tseg) tseg.onclick = function(ev){
+      var b = ev.target.closest('button[data-timing]'); if (!b) return;
+      timing = b.getAttribute('data-timing');
+      try { localStorage.setItem('tfplan_timing', timing); } catch(e){}
+      render();
+    };
+    var dtDate = document.getElementById('dtDate'), dtTime = document.getElementById('dtTime');
+    if (dtDate && dtTime){
+      dtDate.oninput = dtDate.onchange = function(){ selDate = dtDate.value; updateDtHint(); };
+      dtTime.oninput = dtTime.onchange = function(){ selTime = dtTime.value; updateDtHint(); };
+      updateDtHint();
+    }
+
     var startBtn = document.getElementById('btnStart');
     if (startBtn) startBtn.onclick = onStart;
+  }
+
+  /* live preview under the date/time row, e.g. "Moves Fri, Nov 28 at 3:00 PM PT · in 2d 4h" */
+  function updateDtHint(){
+    var el = document.getElementById('dtHint'); if (!el) return;
+    var at = targetMs();
+    var verb = uiMode === 'move' ? 'Moves' : uiMode === 'boomerang' ? 'Returns' : uiMode === '2step' ? 'Second move' : 'Link removed';
+    if (at == null){ el.textContent = 'Pick a date and a time (Pacific).'; el.style.color = 'var(--yellow)'; return; }
+    if (at <= Date.now() + 60000){ el.textContent = fmtWhenPT(at) + ' is in the past — pick a later time.'; el.style.color = 'var(--yellow)'; return; }
+    el.textContent = verb + ' ' + fmtWhenPT(at) + ' · in ' + fmtRemaining(at - Date.now());
+    el.style.color = '';
   }
 
   function onStart(){
@@ -897,8 +980,13 @@ function initPanel(){
     var aName = selA ? selA.options[selA.selectedIndex].text.replace(/ \(current\)$/, '') : null;
     var bId = selB ? selB.value : null;
     var bName = selB ? selB.options[selB.selectedIndex].text.replace(/ \(current\)$/, '') : null;
-    var indefinite = (uiMode === 'link' && selIndef && !customMinutes());
-    var minutes = customMinutes() || selMinutes;
+    var atTs = null;
+    if (timing === 'at'){
+      atTs = targetMs();
+      if (atTs == null || atTs <= Date.now() + 60000){ chip('pick a future date & time', 'err', 2600); updateDtHint(); return; }
+    }
+    var indefinite = (timing === 'countdown' && uiMode === 'link' && selIndef && !customMinutes());
+    var minutes = atTs != null ? Math.max(1, Math.round((atTs - Date.now()) / 60000)) : (customMinutes() || selMinutes);
     var curId = cache.card.idList;
     var curName = (cache.lists.filter(function(l){ return l.id === curId; })[0] || {}).name || 'origin';
 
@@ -907,19 +995,20 @@ function initPanel(){
     if (uiMode === '2step' && (!bId || bId === aId)){ chip('pick two different columns', 'err', 2600); return; }
 
     var now = Date.now();
+    var endAt = atTs != null ? atTs : now + minutes * 60000;   // exact chosen time in date mode
     var stages;
     if (uiMode === 'move'){
-      stages = [{ destListId: aId, destListName: aName, at: now + minutes * 60000, verb: 'moves to' }];
+      stages = [{ destListId: aId, destListName: aName, at: endAt, verb: 'moves to' }];
     } else if (uiMode === 'boomerang'){
       stages = [{ destListId: aId, destListName: aName, at: now, verb: 'moves to' },
-                { destListId: curId, destListName: curName, at: now + minutes * 60000, verb: 'returns to' }];
+                { destListId: curId, destListName: curName, at: endAt, verb: 'returns to' }];
     } else if (uiMode === '2step'){
       stages = [{ destListId: aId, destListName: aName, at: now, verb: 'moves to' },
-                { destListId: bId, destListName: bName, at: now + minutes * 60000, verb: 'then to' }];
+                { destListId: bId, destListName: bName, at: endAt, verb: 'then to' }];
     } else { /* link */
       stages = [{ action:'create-link', destListId: aId, destListName: aName, at: now, verb: 'links into', sym: '⧉→' }];
       if (!indefinite){
-        stages.push({ action:'delete-card', destListId: aId, destListName: aName, at: now + minutes * 60000, verb: 'removes link in', sym: '⧉✕' });
+        stages.push({ action:'delete-card', destListId: aId, destListName: aName, at: endAt, verb: 'removes link in', sym: '⧉✕' });
       }
     }
 
@@ -931,6 +1020,7 @@ function initPanel(){
       durationMin: indefinite ? 0 : minutes,
       stages: stages
     };
+    if (atTs != null) newEntry.timing = 'at';
     if (uiMode === 'link') newEntry.sourceUrl = cache.card.shortLink
       ? 'https://trello.com/c/' + cache.card.shortLink
       : cache.card.url;
