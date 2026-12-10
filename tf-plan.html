@@ -167,6 +167,8 @@
   .wt-entry .wt{border-top:0}
   .wt-entry.checkin{border:1.5px solid var(--yellow); border-radius:7px; padding:0 6px; margin:4px 0}
   .wt-entry.checkin + .wt-entry:not(.checkin){border-top:0}
+  .wt-act{display:flex; justify-content:flex-end; padding:0 0 4px}
+  .wt-act .link{font-size:11.5px; padding:2px 6px}
   .wl-divider{border:0; border-top:1px solid var(--line); margin:14px -4px 2px}
 
   .setup{max-width:560px; margin:26px auto; background:var(--panel); border-radius:10px; padding:16px 20px; color:var(--text)}
@@ -203,7 +205,7 @@
 
 var APP_KEY  = '6268ba8d8351a5d9b0ca51b209ccd821';
 var APP_NAME = 'TF-Plan';
-var APP_VERSION = 'v4.13';   // shown after the name; also cache-busts internal iframe URLs
+var APP_VERSION = 'v4.14';   // shown after the name; also cache-busts internal iframe URLs
 var WL_NOTE_MAX = 160;        // workload note character limit
 /* IMPORTANT — Trello stores ALL of a Power-Up's board/shared keys as ONE
    blob, and every t.set rewrites the whole blob from that browser's cached
@@ -233,9 +235,30 @@ function clockSvgMarkup(size, color){
 function clockDataUri(color){
   return 'data:image/svg+xml;utf8,' + encodeURIComponent(clockSvgMarkup(16, color));
 }
+/* same clock with a yellow dot in the corner: "someone asked for a check-in" */
+function clockDotDataUri(color, dot){
+  var svg = clockSvgMarkup(16, color).replace('</svg>',
+    '<circle cx="12.6" cy="3.4" r="3.1" fill="' + dot + '" stroke="#1d2125" stroke-width="0.8"/></svg>');
+  return 'data:image/svg+xml;utf8,' + encodeURIComponent(svg);
+}
 var ICON_LIGHT_UI = clockDataUri('#42526e');
 var ICON_DARK_UI  = clockDataUri('#e2e3e5');
 var ICON_NEUTRAL  = clockDataUri('#96999e');
+var ICON_LIGHT_ALERT = clockDotDataUri('#42526e', '#e2b203');
+var ICON_DARK_ALERT  = clockDotDataUri('#e2e3e5', '#f5cd47');
+
+/* Who can dismiss check-in requests and gets the check-in board-button
+   alert. Matched by Trello username (preferred) or full name. */
+var WORKLOAD_ADMINS = { usernames: [], names: ['Steven Lucero'] };
+function isWlAdmin(m){
+  if (!m) return false;
+  var u = String(m.username || '').toLowerCase(), n = String(m.fullName || '').toLowerCase();
+  return WORKLOAD_ADMINS.usernames.some(function(x){ return x.toLowerCase() === u; }) ||
+         WORKLOAD_ADMINS.names.some(function(x){ return x.toLowerCase() === n; });
+}
+function pendingCheckins(wl){
+  return Object.keys(wl || {}).filter(function(k){ return wl[k] && wl[k].checkin; }).length;
+}
 function inlineClock(size){ return clockSvgMarkup(size || 14, 'currentColor'); }
 
 /* ----- token plumbing (partition-proof; see beginAuthorize) ----------- */
@@ -810,13 +833,25 @@ function initConnector(){
 
     'board-buttons': function(t){
       ensureScanLoop(t);
-      return [{
-        icon: { light: ICON_LIGHT_UI, dark: ICON_DARK_UI },
-        text: 'TF-Plan',
-        callback: function(t){
-          return t.popup({ title:'TF-Plan ' + APP_VERSION, url:'./tf-plan.html?mode=dashboard&v=' + APP_VERSION, height:560 });
-        }
-      }];
+      var open = function(t){
+        return t.popup({ title:'TF-Plan ' + APP_VERSION, url:'./tf-plan.html?mode=dashboard&v=' + APP_VERSION, height:560 });
+      };
+      /* check-in alert (v4.14): for workload admins, the clock gets a yellow
+         dot and the label shows the count while anyone is waiting. Trello
+         re-asks for board buttons when board data changes. */
+      return Promise.all([
+        t.member('username', 'fullName').catch(function(){ return null; }),
+        t.get('board', 'shared', 'tfplan_workload').catch(function(){ return null; })
+      ]).then(function(res){
+        var n = isWlAdmin(res[0]) ? pendingCheckins(res[1]) : 0;
+        return [{
+          icon: n ? { light: ICON_LIGHT_ALERT, dark: ICON_DARK_ALERT } : { light: ICON_LIGHT_UI, dark: ICON_DARK_UI },
+          text: n ? 'TF-Plan \u00b7 ' + n + ' check-in' + (n > 1 ? 's' : '') : 'TF-Plan',
+          callback: open
+        }];
+      }, function(){
+        return [{ icon: { light: ICON_LIGHT_UI, dark: ICON_DARK_UI }, text: 'TF-Plan', callback: open }];
+      });
     },
 
     'card-badges': function(t){
@@ -1254,7 +1289,7 @@ function initDashboard(){
       t.get('board', 'shared', 'tfplan_log'),
       t.get('board', 'shared', 'tfplan_health').catch(function(){ return null; }),
       t.get('board', 'shared', 'tfplan_workload').catch(function(){ return null; }),
-      t.member('id', 'fullName').catch(function(){ return null; }),
+      t.member('id', 'fullName', 'username').catch(function(){ return null; }),
       t.get('board', 'shared', 'tfplan_movers').catch(function(){ return null; }),
       t.get('member', 'private', REMIND_KEY).catch(function(){ return null; })
     ]).then(function(res){
@@ -1342,10 +1377,13 @@ function initDashboard(){
               '<button class="go inline" id="wlSave" style="margin-left:8px">Update</button>' +
               '</div>' +
               (myWl && myWl.updatedTs ? '<div class="hintline num">last updated ' + fmtClock(myWl.updatedTs) + '</div>' : '') +
+              (myWl && !myWl.checkin && myWl.ciBy ? '<div class="hintline num">check-in request seen by ' + esc(myWl.ciBy) +
+                (myWl.ciTs ? ' \u00b7 ' + fmtClock(myWl.ciTs) : '') + '</div>' : '') +
               '<div class="wl-foot wl-remind"><label class="wl-check"><input type="checkbox" id="wlRemind"' + (remindOn ? ' checked' : '') +
               '> Remind me when my report is 4+ hours old</label><span class="savechip push" id="wlRemindChip" hidden></span></div>';
 
       /* ---- Team workload ---- */
+      var amAdmin = isWlAdmin(me);
       var wlIds = Object.keys(workload).filter(function(k){ return workload[k] && workload[k].updatedTs; });
       if (wlIds.length){
         wlIds.sort(function(a, b){
@@ -1366,6 +1404,7 @@ function initDashboard(){
                   '<span class="wt-meta num' + (stale ? ' stale' : '') + '">' + (w.level || '–') + '/10 · ' + agoTxt + '</span>' +
                   '</div>' +
                   (w.note ? '<div class="wt-note">' + esc(w.note) + '</div>' : '') +
+                  (w.checkin && amAdmin ? '<div class="wt-act"><button class="link" data-dismiss="' + esc(mid) + '">\u2713 Dismiss check-in</button></div>' : '') +
                   '</div>';
         });
         wlHtml += '</div>';
@@ -1488,6 +1527,21 @@ function initDashboard(){
                    setTimeout(function(){ rc.hidden = true; }, 3000); }
         });
       };
+
+      Array.prototype.forEach.call(app.querySelectorAll('[data-dismiss]'), function(btn){
+        btn.onclick = function(){
+          var mid = btn.getAttribute('data-dismiss');
+          btn.disabled = true; btn.textContent = 'dismissing\u2026';
+          saveBoard(t, function(b){
+            var wl = b.tfplan_workload || {};
+            if (!wl[mid] || !wl[mid].checkin) return false;
+            wl[mid].checkin = false;                          // report itself (level, note, time) is kept
+            wl[mid].ciBy = String((me && me.fullName) || '').split(' ')[0] || 'admin';
+            wl[mid].ciTs = Date.now();
+            b.tfplan_workload = wl;
+          }).then(function(){ render(); }, function(){ btn.disabled = false; btn.textContent = 'dismiss failed \u2014 retry'; });
+        };
+      });
 
       var wlSave = document.getElementById('wlSave');
       if (wlSave) wlSave.onclick = function(){
