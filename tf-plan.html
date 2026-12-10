@@ -168,6 +168,23 @@
   .wt-entry.checkin{border:1.5px solid var(--yellow); border-radius:7px; padding:0 6px; margin:4px 0}
   .wt-entry.checkin + .wt-entry:not(.checkin){border-top:0}
   .wt-act{display:flex; justify-content:flex-end; padding:0 0 4px}
+  /* notice bar (board bar) */
+  #app.nudge{padding:8px 14px; background:var(--bg); min-height:100vh}
+  .nb-row,.nb-ci-row,.nb-head{display:flex; align-items:center; gap:10px; min-width:0; font-size:13px}
+  .nb-row{min-height:40px}
+  .nb-row svg,.nb-head svg{flex:0 0 auto; color:var(--yellow)}
+  .nb-msg{flex:0 0 auto; color:var(--text)}
+  .nb-cur{flex:1 1 auto; display:flex; align-items:center; gap:8px; min-width:0}
+  .nb-pill{flex:0 0 auto; border:1.5px solid var(--line); border-radius:999px; padding:1px 9px; font-size:12px; font-weight:700; color:var(--head)}
+  .nb-note{flex:1 1 auto; min-width:0; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12.5px}
+  .nb-note.dim{color:var(--dimmer)}
+  .nb-ci{flex:0 0 auto; color:var(--yellow); font-size:12px}
+  .nb-age{flex:0 0 auto; color:var(--dimmer); font-size:12px}
+  .nb-row .go.inline{flex:0 0 auto; width:auto; margin:0; padding:7px 16px}
+  .nb-row .link,.nb-ci-row .link{flex:0 0 auto; white-space:nowrap}
+  .nb-head{color:var(--head); margin:2px 0 4px}
+  .nb-ci-row{border:1.5px solid var(--yellow); border-radius:7px; padding:5px 10px; margin:0 0 6px}
+  .nb-more{font-size:12px; color:var(--dimmer)}
   .wt-act .link{font-size:11.5px; padding:2px 6px}
   .wl-divider{border:0; border-top:1px solid var(--line); margin:14px -4px 2px}
 
@@ -205,7 +222,7 @@
 
 var APP_KEY  = '6268ba8d8351a5d9b0ca51b209ccd821';
 var APP_NAME = 'TF-Plan';
-var APP_VERSION = 'v4.14';   // shown after the name; also cache-busts internal iframe URLs
+var APP_VERSION = 'v4.15';   // shown after the name; also cache-busts internal iframe URLs
 var WL_NOTE_MAX = 160;        // workload note character limit
 /* IMPORTANT — Trello stores ALL of a Power-Up's board/shared keys as ONE
    blob, and every t.set rewrites the whole blob from that browser's cached
@@ -432,34 +449,97 @@ function repairMyWorkload(t){
   }).catch(function(){}).then(function(){ repairBusy = false; });
 }
 
-function checkWorkloadNudge(t){
+/* =====================================================================
+   NOTICES (v4.15) — a persistent board bar at the bottom of the board
+   (t.boardBar), not a 30-second toast. It stays until the person acts or
+   closes it, and shows our own buttons:
+     'wl' — your workload report is 4h+ old: shows what you posted, with
+            Keep as is (restamps it) / Update… ; × = remind me in 4h.
+     'ci' — (workload admins) someone asked for a check-in: who + Dismiss;
+            × = seen; only a NEW request opens it again.
+   If the board bar can't open, falls back to the old toast.
+   ===================================================================== */
+var barOpen = false, barReasons = [];
+function ciAckKey(ctx){ return 'tfplan_ciack_' + ctx.board + '_' + ctx.member; }
+function ciAckGet(ctx){ try { return JSON.parse(localStorage.getItem(ciAckKey(ctx)) || '{}') || {}; } catch(e){ return {}; } }
+function ciAckSet(ctx, a){ try { localStorage.setItem(ciAckKey(ctx), JSON.stringify(a)); } catch(e){} }
+function pendingCiIds(wl){ return Object.keys(wl || {}).filter(function(k){ return wl[k] && wl[k].checkin; }); }
+
+function checkWorkloadNudge(t){       // (name kept: called from the scan loop)
   var ctx;
   try { ctx = t.getContext(); } catch(e){ return; }
-  if (!ctx || !ctx.member || typeof t.alert !== 'function') return;
+  if (!ctx || !ctx.member) return;
   Promise.all([
     t.get('board', 'shared', 'tfplan_workload'),
-    t.member('username').catch(function(){ return null; }),
+    t.member('id', 'username', 'fullName').catch(function(){ return null; }),
     t.get('member', 'private', REMIND_KEY).catch(function(){ return null; })
   ]).then(function(res){
-    var wl = res[0], mem = res[1], remind = res[2];
-    if (remind === false) return;                 // person turned reminders off
-    var e = wl && wl[ctx.member];
-    var mine = getMyWl(ctx);                      // trust our own newer copy if the board's got overwritten
-    var ts = Math.max((e && e.updatedTs) || 0, (mine && mine.updatedTs) || 0);
-    if (!ts) return;                              // opt-in: only after a first report
-    var now = Date.now();
-    if (now - ts < WORKLOAD_STALE_MS) return;
-    /* once when the report turns 4h old, then at most every 4h while it stays
-       stale. Update resets the stamp to 0 (dashboard). */
-    var k = 'tfplan_wlnudge_' + ctx.board + '_' + ctx.member;
-    var last = 0;
-    try { last = parseInt(localStorage.getItem(k), 10) || 0; } catch(err){}
-    if (now - last < WORKLOAD_NUDGE_EVERY_MS) return;
-    try { localStorage.setItem(k, String(now)); } catch(err){}
-    var exempt = !!(mem && mem.username && WORKLOAD_NUDGE_EXEMPT.indexOf(String(mem.username).toLowerCase()) !== -1);
-    t.alert({ message: 'TF-Plan: your workload report is over 4 hours old \u2014 open the TF-Plan board button and press Update.',
-              duration: exempt ? 12 : NUDGE_ALERT_SECS, display: 'info' });
+    var wl = res[0] || {}, mem = res[1], remind = res[2], now = Date.now();
+    var want = [];
+
+    /* workload: once when the report turns 4h old, then at most every 4h
+       while it stays stale; keeps showing while the bar is open */
+    if (remind !== false){
+      var e = wl[ctx.member], mine = getMyWl(ctx);
+      var ts = Math.max((e && e.updatedTs) || 0, (mine && mine.updatedTs) || 0);
+      if (ts && now - ts >= WORKLOAD_STALE_MS){
+        var k = 'tfplan_wlnudge_' + ctx.board + '_' + ctx.member, last = 0;
+        try { last = parseInt(localStorage.getItem(k), 10) || 0; } catch(err){}
+        var exempt = !!(mem && mem.username && WORKLOAD_NUDGE_EXEMPT.indexOf(String(mem.username).toLowerCase()) !== -1);
+        if (barOpen && barReasons.indexOf('wl') !== -1) want.push('wl');
+        else if (now - last >= WORKLOAD_NUDGE_EVERY_MS){
+          try { localStorage.setItem(k, String(now)); } catch(err){}
+          if (exempt){
+            if (typeof t.alert === 'function') t.alert({ message: 'TF-Plan: your workload report is over 4 hours old — open the TF-Plan board button and press Update.', duration: 12, display: 'info' });
+          } else want.push('wl');
+        }
+      }
+    }
+
+    /* check-ins (admins): open for any pending request not yet seen */
+    if (isWlAdmin(mem)){
+      var pend = pendingCiIds(wl), ack = ciAckGet(ctx), changed = false;
+      Object.keys(ack).forEach(function(mid){ if (pend.indexOf(mid) === -1){ delete ack[mid]; changed = true; } });  // resolved: forget
+      if (changed) ciAckSet(ctx, ack);
+      if (pend.length && (pend.some(function(mid){ return !ack[mid]; }) || (barOpen && barReasons.indexOf('ci') !== -1))) want.push('ci');
+    }
+
+    if (!want.length) return;                                   // the bar closes itself when nothing is left
+    if (barOpen && want.every(function(r){ return barReasons.indexOf(r) !== -1; })) return;
+    openNoticeBar(t, ctx, barOpen ? barReasons.concat(want.filter(function(r){ return barReasons.indexOf(r) === -1; })) : want,
+                  pendingCiIds(wl).length);
   }).catch(function(){});
+}
+
+function openNoticeBar(t, ctx, reasons, nCi){
+  var h = 18 + (reasons.indexOf('wl') !== -1 ? 58 : 0) +
+          (reasons.indexOf('ci') !== -1 ? 30 + 40 * Math.min(nCi || 1, 3) : 0);
+  var fallback = function(){
+    barOpen = false; barReasons = [];
+    if (typeof t.alert !== 'function') return;
+    if (reasons.indexOf('ci') !== -1) t.alert({ message: 'TF-Plan: someone asked for a check-in — open the TF-Plan board button.', duration: NUDGE_ALERT_SECS, display: 'info' });
+    else t.alert({ message: 'TF-Plan: your workload report is over 4 hours old — open the TF-Plan board button and press Update.', duration: NUDGE_ALERT_SECS, display: 'info' });
+  };
+  if (typeof t.boardBar !== 'function') return fallback();
+  barOpen = true; barReasons = reasons.slice();
+  try {
+    var p = t.boardBar({
+      url: './tf-plan.html?mode=nudge&show=' + reasons.join(',') + '&v=' + APP_VERSION,
+      height: h, accentColor: '#f5cd47',
+      callback: function(){                                     // closed (× or by itself)
+        var hadCi = barReasons.indexOf('ci') !== -1;
+        barOpen = false; barReasons = [];
+        if (hadCi){                                             // treat every request shown as seen
+          t.get('board', 'shared', 'tfplan_workload').then(function(wl){
+            var ack = ciAckGet(ctx);
+            pendingCiIds(wl).forEach(function(mid){ ack[mid] = 1; });
+            ciAckSet(ctx, ack);
+          }).catch(function(){});
+        }
+      }
+    });
+    if (p && typeof p.catch === 'function') p.catch(fallback);
+  } catch(e){ fallback(); }
 }
 
 /* cancel semantics: plain entries are removed; a live link entry instead
@@ -1271,6 +1351,112 @@ function showSetup(){
     '<li>On the always-open machine, open the board, click the TF-Plan board button, and authorize.</li></ol></div>';
 }
 
+/* =====================================================================
+   NOTICE BAR — persistent board bar opened by the connector (v4.15)
+   ===================================================================== */
+function initNudge(){
+  var t = window.TrelloPowerUp.iframe({ appKey: APP_KEY, appName: APP_NAME });
+  themeWithRetries(t);
+  var app = document.getElementById('app');
+  app.className = 'nudge';
+  var show = (new URLSearchParams(location.search).get('show') || '').split(',');
+  var ctx = t.getContext();
+  var busy = false;
+
+  function close(){ try { t.closeBoardBar(); } catch(e){} }
+
+  function render(){
+    if (busy) return;
+    Promise.all([
+      t.get('board', 'shared', 'tfplan_workload').catch(function(){ return null; }),
+      t.member('id', 'fullName', 'username').catch(function(){ return null; })
+    ]).then(function(res){
+      var wl = res[0] || {}, me = res[1], now = Date.now(), html = '', any = false;
+
+      if (show.indexOf('wl') !== -1 && me){
+        var e = wl[me.id], mine = getMyWl({ board: ctx.board, member: me.id });
+        var cur = (mine && (!e || mine.updatedTs > (e.updatedTs || 0))) ? mine : e;
+        if (cur && cur.updatedTs && now - cur.updatedTs >= WORKLOAD_STALE_MS){
+          any = true;
+          var lv = cur.level || 5;
+          html += '<div class="nb-row">' + inlineClock(16) +
+                  '<span class="nb-msg"><b>Your workload report is ' + fmtRemaining(now - cur.updatedTs) + ' old.</b> Still accurate?</span>' +
+                  '<span class="nb-cur"><span class="nb-pill num" style="border-color:' + wlColor(lv) + '">' + lv + ' · ' + wlLabel(lv) + '</span>' +
+                  (cur.note ? '<span class="nb-note" title="' + esc(cur.note) + '">“' + esc(cur.note) + '”</span>' : '<span class="nb-note dim">no note</span>') +
+                  (cur.checkin ? '<span class="nb-ci">check-in requested</span>' : '') + '</span>' +
+                  '<button class="go inline" id="nbKeep">Keep as is</button>' +
+                  '<button class="link" id="nbUpdate">Update…</button>' +
+                  '<button class="link" data-close title="Remind me again in 4 hours">Later</button></div>';
+        }
+      }
+
+      if (show.indexOf('ci') !== -1 && isWlAdmin(me)){
+        var pend = pendingCiIds(wl).sort(function(a, b){ return (wl[b].updatedTs || 0) - (wl[a].updatedTs || 0); });
+        if (pend.length){
+          any = true;
+          html += '<div class="nb-head">' + inlineClock(14) + '<b>' + pend.length + ' check-in request' + (pend.length > 1 ? 's' : '') + '</b>' +
+                  '<button class="link push" data-close title="Hide until someone new asks">Hide</button></div>';
+          pend.slice(0, 3).forEach(function(mid){
+            var w = wl[mid];
+            html += '<div class="nb-ci-row"><b>' + esc(w.name || '—') + '</b>' +
+                    '<span class="nb-pill num" style="border-color:' + wlColor(w.level || 0) + '">' + (w.level || '–') + '/10</span>' +
+                    '<span class="nb-note" title="' + esc(w.note || '') + '">' + (w.note ? '“' + esc(w.note) + '”' : '') + '</span>' +
+                    '<span class="nb-age num">' + fmtRemaining(now - (w.updatedTs || now)) + ' ago</span>' +
+                    '<button class="link" data-dismiss="' + esc(mid) + '">✓ Dismiss check-in</button></div>';
+          });
+          if (pend.length > 3) html += '<div class="nb-more">+ ' + (pend.length - 3) + ' more — open the TF-Plan board button</div>';
+        }
+      }
+
+      if (!any){ close(); return; }                     // nothing left to say: the bar closes itself
+      app.innerHTML = html;
+
+      Array.prototype.forEach.call(app.querySelectorAll('[data-close]'), function(x){ x.onclick = close; });
+      var keep = document.getElementById('nbKeep');
+      if (keep) keep.onclick = function(){
+        busy = true; keep.disabled = true; keep.textContent = 'saving…';
+        var kept = null;
+        saveBoard(t, function(b){
+          var w = b.tfplan_workload || {};
+          var base = w[me.id], mine = getMyWl({ board: ctx.board, member: me.id });
+          if (mine && (!base || mine.updatedTs > (base.updatedTs || 0))) base = mine;
+          if (!base) return false;
+          kept = { name: base.name || me.fullName, level: base.level, note: base.note || '', checkin: !!base.checkin, updatedTs: Date.now() };
+          w[me.id] = kept;                                  // same report, fresh time
+          b.tfplan_workload = w;
+        }).then(function(){
+          if (kept) setMyWl({ board: ctx.board, member: me.id }, kept);
+          try { localStorage.setItem('tfplan_wlnudge_' + ctx.board + '_' + me.id, '0'); } catch(e){}
+          busy = false; render();
+        }, function(){ busy = false; keep.disabled = false; keep.textContent = 'save failed — retry'; });
+      };
+      var upd = document.getElementById('nbUpdate');
+      if (upd) upd.onclick = function(ev){
+        try { t.popup({ title: 'TF-Plan ' + APP_VERSION, url: './tf-plan.html?mode=dashboard&v=' + APP_VERSION, height: 560, mouseEvent: ev }); }
+        catch(e){ upd.textContent = 'use the TF-Plan board button'; }
+      };
+      Array.prototype.forEach.call(app.querySelectorAll('[data-dismiss]'), function(btn){
+        btn.onclick = function(){
+          var mid = btn.getAttribute('data-dismiss');
+          btn.disabled = true; btn.textContent = 'dismissing…'; busy = true;
+          saveBoard(t, function(b){
+            var w = b.tfplan_workload || {};
+            if (!w[mid] || !w[mid].checkin) return false;
+            w[mid].checkin = false;
+            w[mid].ciBy = String((me && me.fullName) || '').split(' ')[0] || 'admin';
+            w[mid].ciTs = Date.now();
+            b.tfplan_workload = w;
+          }).then(function(){ busy = false; render(); }, function(){ busy = false; btn.disabled = false; btn.textContent = 'dismiss failed — retry'; });
+        };
+      });
+    });
+  }
+
+  render();
+  setInterval(render, 5000);
+  t.render(function(){ applyTheme(t); render(); });
+}
+
 function initDashboard(){
   var app = document.getElementById('app');
   var t = window.TrelloPowerUp.iframe({ appKey: APP_KEY, appName: APP_NAME });
@@ -1656,6 +1842,7 @@ function boot(){
     }
     if      (mode === 'panel')     initPanel();
     else if (mode === 'dashboard') initDashboard();
+    else if (mode === 'nudge')     initNudge();
     else                           initConnector();
   })();
 }
