@@ -169,22 +169,29 @@
   .wt-entry.checkin + .wt-entry:not(.checkin){border-top:0}
   .wt-act{display:flex; justify-content:flex-end; padding:0 0 4px}
   /* notice bar (board bar) */
-  #app.nudge{padding:8px 14px; background:var(--bg); min-height:100vh}
-  .nb-row,.nb-ci-row,.nb-head{display:flex; align-items:center; gap:10px; min-width:0; font-size:13px}
-  .nb-row{min-height:40px}
-  .nb-row svg,.nb-head svg{flex:0 0 auto; color:var(--yellow)}
-  .nb-msg{flex:0 0 auto; color:var(--text)}
-  .nb-cur{flex:1 1 auto; display:flex; align-items:center; gap:8px; min-width:0}
+  /* notice bar (board bar): Trello makes the bar full-width and won't let a
+     Power-Up change that, so the content is a ~2-column card on the left and
+     the rest of the strip is left transparent (v4.16). */
+  #app.nudge{padding:6px 12px; background:transparent; max-width:584px}
+  .nb-card{background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:10px 12px;
+    box-shadow:0 4px 14px rgba(0,0,0,.28); margin:0 0 8px}
+  .nb-title,.nb-head{display:flex; align-items:center; gap:8px; font-size:13px; color:var(--text); min-width:0}
+  .nb-title svg,.nb-head svg{flex:0 0 auto; color:var(--yellow)}
+  .nb-cur{display:flex; align-items:center; gap:8px; min-width:0; margin:8px 0 0}
   .nb-pill{flex:0 0 auto; border:1.5px solid var(--line); border-radius:999px; padding:1px 9px; font-size:12px; font-weight:700; color:var(--head)}
   .nb-note{flex:1 1 auto; min-width:0; color:var(--dim); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12.5px}
   .nb-note.dim{color:var(--dimmer)}
   .nb-ci{flex:0 0 auto; color:var(--yellow); font-size:12px}
   .nb-age{flex:0 0 auto; color:var(--dimmer); font-size:12px}
-  .nb-row .go.inline{flex:0 0 auto; width:auto; margin:0; padding:7px 16px}
-  .nb-row .link,.nb-ci-row .link{flex:0 0 auto; white-space:nowrap}
-  .nb-head{color:var(--head); margin:2px 0 4px}
-  .nb-ci-row{border:1.5px solid var(--yellow); border-radius:7px; padding:5px 10px; margin:0 0 6px}
-  .nb-more{font-size:12px; color:var(--dimmer)}
+  .nb-actions{display:flex; align-items:center; gap:6px; margin:10px 0 0}
+  .nb-actions .go.inline{flex:0 0 auto; width:auto; margin:0; padding:7px 16px}
+  .nb-card .link{flex:0 0 auto; white-space:nowrap}
+  .nb-head{color:var(--head); margin:0 0 6px}
+  .nb-ci-row{border:1.5px solid var(--yellow); border-radius:7px; padding:6px 10px; margin:0 0 6px}
+  .nb-ci-row:last-child{margin-bottom:0}
+  .nb-ci-top{display:flex; align-items:center; gap:8px; min-width:0; font-size:13px}
+  .nb-ci-row .nb-note{display:block; margin-top:2px}
+  .nb-more{font-size:12px; color:var(--dimmer); margin-top:4px}
   .wt-act .link{font-size:11.5px; padding:2px 6px}
   .wl-divider{border:0; border-top:1px solid var(--line); margin:14px -4px 2px}
 
@@ -222,7 +229,7 @@
 
 var APP_KEY  = '6268ba8d8351a5d9b0ca51b209ccd821';
 var APP_NAME = 'TF-Plan';
-var APP_VERSION = 'v4.15';   // shown after the name; also cache-busts internal iframe URLs
+var APP_VERSION = 'v4.16';   // shown after the name; also cache-busts internal iframe URLs
 var WL_NOTE_MAX = 160;        // workload note character limit
 /* IMPORTANT — Trello stores ALL of a Power-Up's board/shared keys as ONE
    blob, and every t.set rewrites the whole blob from that browser's cached
@@ -512,8 +519,9 @@ function checkWorkloadNudge(t){       // (name kept: called from the scan loop)
 }
 
 function openNoticeBar(t, ctx, reasons, nCi){
-  var h = 18 + (reasons.indexOf('wl') !== -1 ? 58 : 0) +
-          (reasons.indexOf('ci') !== -1 ? 30 + 40 * Math.min(nCi || 1, 3) : 0);
+  var n = Math.min(nCi || 1, 3);           // stacked ~2-column card (v4.16)
+  var h = 14 + (reasons.indexOf('wl') !== -1 ? 128 : 0) +
+          (reasons.indexOf('ci') !== -1 ? 52 + 62 * n + ((nCi || 0) > 3 ? 20 : 0) : 0);
   var fallback = function(){
     barOpen = false; barReasons = [];
     if (typeof t.alert !== 'function') return;
@@ -1379,14 +1387,14 @@ function initNudge(){
         if (cur && cur.updatedTs && now - cur.updatedTs >= WORKLOAD_STALE_MS){
           any = true;
           var lv = cur.level || 5;
-          html += '<div class="nb-row">' + inlineClock(16) +
-                  '<span class="nb-msg"><b>Your workload report is ' + fmtRemaining(now - cur.updatedTs) + ' old.</b> Still accurate?</span>' +
-                  '<span class="nb-cur"><span class="nb-pill num" style="border-color:' + wlColor(lv) + '">' + lv + ' · ' + wlLabel(lv) + '</span>' +
+          html += '<div class="nb-card">' +
+                  '<div class="nb-title">' + inlineClock(16) + '<span><b>Your workload report is ' + fmtRemaining(now - cur.updatedTs) + ' old.</b> Still accurate?</span></div>' +
+                  '<div class="nb-cur"><span class="nb-pill num" style="border-color:' + wlColor(lv) + '">' + lv + ' · ' + wlLabel(lv) + '</span>' +
                   (cur.note ? '<span class="nb-note" title="' + esc(cur.note) + '">“' + esc(cur.note) + '”</span>' : '<span class="nb-note dim">no note</span>') +
-                  (cur.checkin ? '<span class="nb-ci">check-in requested</span>' : '') + '</span>' +
-                  '<button class="go inline" id="nbKeep">Keep as is</button>' +
+                  (cur.checkin ? '<span class="nb-ci">check-in requested</span>' : '') + '</div>' +
+                  '<div class="nb-actions"><button class="go inline" id="nbKeep">Keep as is</button>' +
                   '<button class="link" id="nbUpdate">Update…</button>' +
-                  '<button class="link" data-close title="Remind me again in 4 hours">Later</button></div>';
+                  '<button class="link" data-close title="Remind me again in 4 hours">Later</button></div></div>';
         }
       }
 
@@ -1394,17 +1402,18 @@ function initNudge(){
         var pend = pendingCiIds(wl).sort(function(a, b){ return (wl[b].updatedTs || 0) - (wl[a].updatedTs || 0); });
         if (pend.length){
           any = true;
-          html += '<div class="nb-head">' + inlineClock(14) + '<b>' + pend.length + ' check-in request' + (pend.length > 1 ? 's' : '') + '</b>' +
+          html += '<div class="nb-card"><div class="nb-head">' + inlineClock(14) + '<b>' + pend.length + ' check-in request' + (pend.length > 1 ? 's' : '') + '</b>' +
                   '<button class="link push" data-close title="Hide until someone new asks">Hide</button></div>';
           pend.slice(0, 3).forEach(function(mid){
             var w = wl[mid];
-            html += '<div class="nb-ci-row"><b>' + esc(w.name || '—') + '</b>' +
+            html += '<div class="nb-ci-row"><div class="nb-ci-top"><b>' + esc(w.name || '—') + '</b>' +
                     '<span class="nb-pill num" style="border-color:' + wlColor(w.level || 0) + '">' + (w.level || '–') + '/10</span>' +
-                    '<span class="nb-note" title="' + esc(w.note || '') + '">' + (w.note ? '“' + esc(w.note) + '”' : '') + '</span>' +
                     '<span class="nb-age num">' + fmtRemaining(now - (w.updatedTs || now)) + ' ago</span>' +
-                    '<button class="link" data-dismiss="' + esc(mid) + '">✓ Dismiss check-in</button></div>';
+                    '<button class="link push" data-dismiss="' + esc(mid) + '">✓ Dismiss check-in</button></div>' +
+                    (w.note ? '<span class="nb-note" title="' + esc(w.note) + '">“' + esc(w.note) + '”</span>' : '') + '</div>';
           });
           if (pend.length > 3) html += '<div class="nb-more">+ ' + (pend.length - 3) + ' more — open the TF-Plan board button</div>';
+          html += '</div>';
         }
       }
 
